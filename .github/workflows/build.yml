@@ -139,6 +139,41 @@ jobs:
         run: |
           .\build_AllNoSdv.bat
 
+      - name: Self-sign driver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "kvm-guest-drivers-windows\viogpu\Install\Win10\amd64"
+          if (-not (Test-Path "$pkg\viogpu3d.inf")) { throw "viogpu3d.inf not found in $pkg" }
+
+          $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $signtool = Get-ChildItem $kits -Recurse -Filter signtool.exe |
+            Where-Object FullName -like "*\x64\*" | Sort-Object FullName -Descending | Select-Object -First 1
+          $inf2cat = Get-ChildItem $kits -Recurse -Filter Inf2Cat.exe |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool -or -not $inf2cat) { throw "signtool or Inf2Cat not found" }
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=viogpu3d self-signed" `
+            -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(3)
+
+          function Sign($files) {
+            foreach ($f in $files) {
+              & $signtool.FullName sign /fd sha256 /s My /sha1 $cert.Thumbprint $f.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Signing failed: $($f.Name)" }
+            }
+          }
+
+          # Binaries first, because the catalogs store their hashes
+          Sign (Get-ChildItem "$pkg\*" -Include *.sys, *.dll, *.exe)
+
+          Remove-Item "$pkg\*.cat" -ErrorAction SilentlyContinue
+          & $inf2cat.FullName /driver:$((Resolve-Path $pkg).Path) /os:10_X64 /uselocaltime
+          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed" }
+          Sign (Get-ChildItem "$pkg\*.cat")
+
+          # Public certificate only; the private key disappears with the runner
+          Export-Certificate -Cert $cert -FilePath "$pkg\viogpu3d.cer" | Out-Null
+
       - name: Collect build artifacts
         run: |
           # Copy Mesa DLLs
@@ -186,3 +221,10 @@ jobs:
           path: |
             kvm-guest-drivers-windows/viogpu/
           if-no-files-found: warn
+
+      - name: Upload signed driver package
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-driver
+          path: kvm-guest-drivers-windows/viogpu/Install/Win10/amd64/
+          if-no-files-found: error
